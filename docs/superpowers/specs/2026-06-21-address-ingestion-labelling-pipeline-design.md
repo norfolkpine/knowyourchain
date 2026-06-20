@@ -7,8 +7,9 @@
 ## 1. Purpose & context
 
 KnowYourChain is a Chainalysis-style blockchain address-intelligence platform. This
-document specifies its **foundation data pipeline**: ingest all addresses from supported
-chains, normalize them, and attach labels (category tags, named attribution, risk score,
+document specifies its **foundation data pipeline**: ingest **all addresses observable from
+supported source transactions**, normalize them, and attach labels (category tags, named
+attribution, risk score,
 and entity clustering). Downstream platform features (investigations UI, flow tracing,
 alerting) build on the Gold tables this pipeline produces.
 
@@ -89,6 +90,14 @@ no addresses table, no Ethereum event logs/receipts, and no traces. Implications
     bytecode/receipts). v1 infers only the clear case (`to == null` ⇒ contract creation);
     `address_type` otherwise = `unknown`.
 
+### Coverage caveat ("observable addresses")
+We ingest only addresses **observable from supported source transactions**. The following
+are **systematically missed** in v1 and must not be implied as covered:
+- ETH contracts with no direct externally-originated tx exposure.
+- Token-only addresses (activity exists only in ERC-20 logs, which we don't ingest).
+- Internal-only activity (value moved solely via traces/internal calls).
+This phrasing ("observable addresses") is used throughout instead of "all addresses".
+
 ### Prerequisite
 Register the public bucket as a read-only **Unity Catalog external location**:
 ```sql
@@ -112,6 +121,15 @@ Pattern (per table), via `cloudFiles` with `cloudFiles.region=us-east-2`,
 by block date. Auto Loader gives backfill + incremental in one model; backfill runs the same
 job from history. Schema is captured as-is plus `_ingested_at` and source-path metadata.
 
+> **Prerequisite spike (must pass before building Bronze):** prove `cloudFiles` can **list
+> and checkpoint** the public bucket from our workspace. Auto Loader checkpointing gives
+> exactly-once file-ingestion semantics, but a public bucket behind a Unity Catalog external
+> location can be awkward for file discovery, and the **initial full listing of BTC/ETH
+> history is large and can be slow/expensive**. The spike validates: (a) `cloudFiles` listing
+> works against the external location; (b) checkpoint persists and resumes; (c) directory
+> listing vs. file-notification mode and backfill cost are acceptable. If listing proves
+> impractical, fall back to a partitioned `read_files(...)` date-windowed backfill.
+
 ### 5.2 Labels (plain connector jobs)
 One small job per source, all behind a common connector interface
 (`fetch() -> raw_records`), writing `bronze.labels_raw_<source>` with `ingested_at`, source
@@ -124,15 +142,35 @@ name, and source version/hash. v1 sources:
 
 Sources are pluggable so adding lists later is a new connector, not a schema change.
 
+**Source governance (label sources are the weakest input — treat them carefully).** OFAC is
+authoritative; Etherscan tags, community GitHub sets, and scraped exchange sets can be stale,
+inaccurate, scraped, or **legally questionable**. Each connector record carries:
+- `source_license` / `source_terms` — licensing & permitted-use metadata (gate ingestion of
+  sources whose terms we can't satisfy).
+- `source_fetched_at` + `source_version`/hash — freshness and change tracking.
+- `source_confidence` — per-source trust weight feeding label resolution in Gold.
+- **Manual-review workflow** — a `silver.labels_review` overlay where analysts can confirm,
+  override, or reject ingested labels; manual decisions outrank automated source priority and
+  are versioned (who/when/why). This is the bridge to future analyst-curated ground truth.
+
 ## 6. Silver — normalization (DLT)
 
 - **`silver.addresses`** — unified cross-chain address dimension.
   - PK: `(chain, address)`. Columns: `address_type`
     (BTC: `p2pkh|p2sh|bech32`; ETH: `eoa|contract|unknown`), `first_seen`, `last_seen`,
     `tx_count`. Derived from exploding BTC tx `inputs`/`outputs` and ETH `from`/`to`.
-- **`silver.transfers`** — normalized value edges:
-  `(chain, tx_hash, from_address, to_address, value, asset, block_ts)`. v1 `asset` =
-  native (`BTC`/`ETH`). Substrate for clustering and graph/flow analysis.
+- **BTC value modelling** — Bitcoin transactions are **many-input/many-output**, so a single
+  `(from_address, to_address, value)` edge is not naturally defined. We store **two** tables:
+  - **`silver.btc_utxo_movements`** — lossless UTXO-level facts: spent inputs and created
+    outputs per tx `(tx_hash, vin/vout index, address, value, spending_tx_hash, block_ts)`.
+    This is the source of truth for investigations and clustering.
+  - **`silver.transfers`** (BTC rows) — **heuristic allocated** input→output flows derived
+    from `btc_utxo_movements` (allocation method recorded in `alloc_method`). Approximate by
+    construction; for analytics/graph, not accounting.
+- **`silver.transfers`** — normalized value edges (unified across chains):
+  `(chain, tx_hash, from_address, to_address, value, asset, block_ts, alloc_method)`. ETH
+  rows are exact native-ETH transfers (`alloc_method = exact`); BTC rows are allocated (see
+  above). v1 `asset` = native (`BTC`/`ETH`). Substrate for clustering and graph/flow analysis.
 - **`silver.address_activity`** — per-address behavioral features (counterparty count,
   in/out volume, activity span, tx frequency) for risk scoring.
 - **`silver.labels`** — normalized label facts:
@@ -144,7 +182,11 @@ and value sanity at Bronze→Silver; bad rows are quarantined/dropped per expect
 
 ## 7. Gold — clustering, label resolution, risk (plain Spark jobs)
 
-- **`gold.clusters`** — entity clustering. Output `(chain, address, cluster_id)`.
+- **`gold.clusters`** — entity clustering. **Clustering is its own first-class, versioned job
+  family**, not a side-effect of label resolution (BTC union-find can grow huge and evolves
+  as heuristics improve). Output `(chain, address, cluster_id, cluster_run_id,
+  heuristic_version, valid_from, valid_to)` so cluster assignments are reproducible and
+  time-travel-able across heuristic revisions; downstream tables reference a `cluster_run_id`.
   - **BTC**: union-find over co-spent inputs (common-input-ownership heuristic); optional
     change-address heuristics as a refinement.
   - **ETH**: lighter — exchange deposit-address grouping (no UTXO co-spend in account model).
@@ -155,6 +197,13 @@ and value sanity at Bronze→Silver; bad rows are quarantined/dropped per expect
   - `risk_score` (rule-based v1): function of category severity (sanctioned/mixer high),
     **N-hop proximity** to known-illicit addresses in the transfer graph, and behavioral
     features. ML propagation deferred.
+  - **Explainability (first-class, not optional)** — every scored/labelled row carries:
+    - `risk_reasons` — human-readable contributing factors (e.g. "1-hop from OFAC address X").
+    - `risk_inputs` — structured inputs/feature values used (for audit/replay).
+    - `score_version` — version of the risk-scoring ruleset that produced `risk_score`.
+    - `label_resolution_version` — version of the source-priority/conflict-resolution logic.
+    These let us defend, audit, and reproduce any verdict — essential for compliance-grade
+    intelligence.
 - **`gold.address_edges`** — aggregated address/cluster-level edges for downstream
   graph/flow tracing.
 
@@ -167,13 +216,18 @@ Two **Databricks Workflows**:
 Incremental mechanics:
 - On-chain: Auto Loader checkpoints (DLT-managed) process only new files.
 - Labels: connector jobs `MERGE` into Bronze/Silver (idempotent on source key + version).
-- Gold: recompute clusters/scores on the **changed address set** for daily runs, with a
-  **periodic full cluster recompute** (clustering is global; incremental-only drifts).
+- Gold: recompute scores on the **changed address set** for daily runs. Clustering is global,
+  so incremental-only assignments drift — daily runs do lightweight incremental cluster updates
+  but a **periodic full recompute** publishes a new `cluster_run_id`/`heuristic_version`
+  (old runs retained via `valid_from`/`valid_to`). Risk scores carry `score_version`; a ruleset
+  change triggers a full re-score, not just a delta.
 
 ## 9. Serving & consumers
 
 - **Serving sync**: Delta **Change Data Feed** on `gold.address_labels` → API serving store
-  (Postgres or Databricks online table) for low-latency "what is this address?" lookups.
+  (Postgres or Databricks online table) for low-latency "what is this address?" lookups. CDF
+  supports both batch and streaming consumption (`readChangeFeed` / `table_changes()`), so the
+  serving sync can run as a scheduled batch now and move to streaming later without redesign.
 - **Graph/flow**: `gold.address_edges` + `gold.clusters` feed graph consumers.
 - **Analytics**: Databricks SQL over Gold.
 
@@ -196,6 +250,8 @@ Incremental mechanics:
 
 ## 12. Open items for implementation planning
 
+- **First task = Auto Loader spike** (§5.1): prove `cloudFiles` listing/checkpoint against the
+  public bucket before committing to the Bronze design.
 - One catalog vs. three for bronze/silver/gold (workspace convention).
 - Concrete serving store choice (Postgres vs. Databricks online table).
 - Exact OSINT source endpoints/formats and refresh cadence per source.
