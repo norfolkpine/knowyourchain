@@ -4,10 +4,20 @@ import pytest
 
 
 def pytest_configure(config):
-    """Ensure Java is available in PATH for PySpark."""
-    homebrew_java_path = "/opt/homebrew/opt/openjdk/bin"
-    if homebrew_java_path not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = f"{homebrew_java_path}:{os.environ.get('PATH', '')}"
+    """Point PySpark at a compatible JDK (Spark 3.5 supports Java 11/17/21, not 26)."""
+    if os.environ.get("JAVA_HOME"):
+        return
+    candidates = [
+        "/opt/homebrew/opt/openjdk@17",
+        "/opt/homebrew/opt/openjdk@21",
+        "/opt/homebrew/opt/openjdk@11",
+        "/usr/lib/jvm/java-17-openjdk",
+    ]
+    for home in candidates:
+        if os.path.isdir(os.path.join(home, "bin")):
+            os.environ["JAVA_HOME"] = home
+            os.environ["PATH"] = f"{home}/bin:{os.environ.get('PATH', '')}"
+            return
 
 
 @pytest.fixture(scope="session")
