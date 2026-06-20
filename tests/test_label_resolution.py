@@ -25,3 +25,13 @@ def test_manual_override_wins():
 def test_same_source_higher_confidence_wins():
     out = resolve([_f("exchange", "github", 0.2), _f("mixer", "github", 0.8)])
     assert out["category"] == "mixer"
+
+
+def test_category_tie_break_lexicographic():
+    out = resolve([_f("mixer", "github", 0.5), _f("exchange", "github", 0.5)])
+    assert out["category"] == "exchange"
+
+
+def test_category_tie_break_prefix():
+    out = resolve([_f("exchange_dex", "github", 0.5), _f("exchange", "github", 0.5)])
+    assert out["category"] == "exchange"
