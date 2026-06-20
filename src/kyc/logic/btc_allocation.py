@@ -1,4 +1,10 @@
-"""Heuristic proportional (haircut) allocation of BTC tx value into address edges."""
+"""Heuristic proportional (haircut) allocation of BTC tx value into address edges.
+
+Each output's value is split across all inputs in proportion to each input's
+share of total input value. Therefore total allocated value equals total OUTPUT
+value: transaction fees (total_in - total_out) are intentionally NOT attributed
+to recipient addresses. Allocated edge value = out_val * (in_val / total_in).
+"""
 
 
 def allocate_haircut(tx_hash, inputs, outputs):

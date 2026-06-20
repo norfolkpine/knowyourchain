@@ -25,3 +25,12 @@ def test_coinbase_has_null_source():
 
 def test_zero_output_value_yields_no_edges():
     assert allocate_haircut("z", [("A", 10)], [("B", 0)]) == []
+
+
+def test_fee_bearing_tx_allocates_only_output_value():
+    # total_in=100, total_out=90 (10 fee). Allocated total must equal total OUTPUT (90),
+    # not total input — fees are not attributed to recipients.
+    edges = allocate_haircut("txfee", [("A", 100)], [("B", 90)])
+    assert sum(e["value"] for e in edges) == 90.0
+    assert edges[0]["from_address"] == "A"
+    assert edges[0]["to_address"] == "B"
