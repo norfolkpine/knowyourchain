@@ -421,7 +421,7 @@ Bitcoin txns are many-in/many-out, so input→output edges are not naturally def
 
 **Interfaces:**
 - Consumes: per-tx inputs/outputs as lists of `(address, value)` tuples.
-- Produces: `allocate_haircut(tx_hash, inputs, outputs) -> list[dict]` with keys `tx_hash, from_address, to_address, value, alloc_method`. Allocated `value = input_value * (output_value / total_output_value)`. Empty inputs (coinbase) → `from_address=None`.
+- Produces: `allocate_haircut(tx_hash, inputs, outputs) -> list[dict]` with keys `tx_hash, from_address, to_address, value, alloc_method`. Allocated `value = output_value * (input_value / total_input_value)` — each output's value is split across inputs, so total allocated equals total **output** value and transaction fees are intentionally not attributed to recipients. Empty inputs (coinbase) → `from_address=None`.
 
 - [ ] **Step 1: Write the failing test**
 
