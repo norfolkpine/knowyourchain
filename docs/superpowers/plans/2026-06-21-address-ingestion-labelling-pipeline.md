@@ -667,13 +667,11 @@ SOURCE_PRIORITY = {
 def resolve(facts):
     if not facts:
         return None
-    best = max(
+    best = min(
         facts,
-        key=lambda f: (SOURCE_PRIORITY.get(f["source"], 0),
-                       f.get("confidence") or 0.0,
-                       # category asc tie-break: smaller string should win,
-                       # so invert by comparing on a tuple where we negate rank
-                       tuple(-ord(c) for c in (f["category"] or ""))),
+        key=lambda f: (-SOURCE_PRIORITY.get(f["source"], 0),
+                       -(f.get("confidence") or 0.0),
+                       f["category"] or ""),  # category ascending; correct for prefixes
     )
     return {**best, "label_resolution_version": LABEL_RESOLUTION_VERSION}
 ```
